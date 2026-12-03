@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Search, X, RefreshCw } from 'lucide-react';
 import { useDebounce } from '../hooks/useDebounce';
+import type { VerificationDecision } from '../VerificationDrawer';
 
 const API = process.env.NEXT_PUBLIC_API_BASE;
 const LIMIT = 25;
@@ -37,6 +38,8 @@ interface Meta {
 interface VerificationsTabProps {
   onOpenVerifyDrawer: (userId: string, name: string, sessionId?: string) => void;
   onVerifyBadge: (count: number) => void;
+  /** The latest approve/decline, applied to its row without reloading the list. */
+  lastDecision: VerificationDecision | null;
   token: string;
 }
 
@@ -72,7 +75,7 @@ function displayName(r: SessionRow): string {
   return app || r.full_name || 'Unknown courier';
 }
 
-export default function VerificationsTab({ onOpenVerifyDrawer, onVerifyBadge, token }: VerificationsTabProps) {
+export default function VerificationsTab({ onOpenVerifyDrawer, onVerifyBadge, lastDecision, token }: VerificationsTabProps) {
   const [rows, setRows] = useState<SessionRow[]>([]);
   const [meta, setMeta] = useState<Meta | null>(null);
   const [loading, setLoading] = useState(false);
@@ -92,16 +95,20 @@ export default function VerificationsTab({ onOpenVerifyDrawer, onVerifyBadge, to
   const hasMoreRef = useRef(false);
   const loadingRef = useRef(false);
   const reqIdRef = useRef(0); // drop responses that belong to an older query
+  const rowsRef = useRef<SessionRow[]>([]);
+  rowsRef.current = rows;
+  const shrunkRef = useRef(0); // rows that stopped matching the filter because they were decided
   const sentinelRef = useRef<HTMLDivElement>(null);
 
   const load = useCallback(
-    async (page: number, sync = false) => {
-      if (page > 1 && (loadingRef.current || !hasMoreRef.current)) return;
-      const reqId = page === 1 ? ++reqIdRef.current : reqIdRef.current;
+    async (page: number, { sync = false, append = false } = {}) => {
+      if (append && (loadingRef.current || !hasMoreRef.current)) return;
+      const reqId = append ? reqIdRef.current : ++reqIdRef.current;
+      const shrunkAtStart = shrunkRef.current;
       loadingRef.current = true;
       setLoading(true);
       if (sync) setSyncing(true);
-      if (page === 1) setError(null);
+      if (!append) setError(null);
 
       try {
         const { search: q, filter: status } = queryRef.current;
@@ -130,15 +137,18 @@ export default function VerificationsTab({ onOpenVerifyDrawer, onVerifyBadge, to
         const newRows: SessionRow[] = body.data ?? [];
         const m: Meta = body.meta;
         setRows(prev => {
-          if (page === 1) return newRows;
+          if (!append) return newRows;
           // The snapshot can refresh between pages; skip anything already shown.
           const seen = new Set(prev.map(r => r.session_id));
           return [...prev, ...newRows.filter(r => !seen.has(r.session_id))];
         });
         setMeta(m);
         onVerifyBadge(m?.in_review ?? 0);
-        pageRef.current = page + 1;
-        hasMoreRef.current = page < (m?.pages ?? 0);
+        // A row decided while this was loading moves later rows up a place, so
+        // read this page again next time (repeats are skipped above).
+        const shrunk = shrunkRef.current !== shrunkAtStart;
+        pageRef.current = shrunk ? page : page + 1;
+        hasMoreRef.current = shrunk ? page <= (m?.pages ?? 0) : page < (m?.pages ?? 0);
         setHasMore(hasMoreRef.current);
       } catch {
         if (reqId === reqIdRef.current) setError('Network error — check your connection and try again.');
@@ -162,12 +172,58 @@ export default function VerificationsTab({ onOpenVerifyDrawer, onVerifyBadge, to
     load(1);
   }, [debouncedSearch, filter, load]);
 
+  // An approve/decline updates its own row, so the list stays exactly where the
+  // admin left it. With a status filter on, the row stays visible with its new
+  // status until the list is next loaded.
+  const seenDecisionRef = useRef(lastDecision); // one from before this tab opened is already in its data
+  useEffect(() => {
+    if (!lastDecision || lastDecision === seenDecisionRef.current) return;
+    seenDecisionRef.current = lastDecision;
+    const { session_id, status, now_current } = lastDecision;
+
+    const target = rowsRef.current.find(r => r.session_id === session_id);
+    const courier = target?.user?.user_id ?? target?.user_id ?? null;
+    const next = rowsRef.current.map(r => {
+      if (r.session_id === session_id) return { ...r, status, is_latest: now_current || r.is_latest };
+      // The app now checks the decided attempt instead of this older one.
+      if (now_current && courier && (r.user?.user_id ?? r.user_id) === courier) return { ...r, is_latest: false };
+      return r;
+    });
+    setRows(next);
+
+    const { filter: activeFilter } = queryRef.current;
+    const leavesFilter = activeFilter === 'In Review';
+    setMeta(m => {
+      if (!m) return m;
+      const total = leavesFilter ? Math.max(0, m.total - 1) : m.total;
+      return {
+        ...m,
+        total,
+        pages: Math.ceil(total / m.limit),
+        in_review: Math.max(0, m.in_review - 1),
+        status_counts: {
+          ...m.status_counts,
+          'In Review': Math.max(0, (m.status_counts['In Review'] ?? 0) - 1),
+          [status]: (m.status_counts[status] ?? 0) + 1,
+        },
+      };
+    });
+
+    // Rows further down moved up a place on the server, so step the next page
+    // back far enough that none is skipped.
+    if (leavesFilter) {
+      shrunkRef.current += 1;
+      const stillMatching = next.filter(r => r.status === activeFilter).length;
+      pageRef.current = Math.min(pageRef.current, Math.floor(stillMatching / LIMIT) + 1);
+    }
+  }, [lastDecision]);
+
   useEffect(() => {
     const el = sentinelRef.current;
     if (!el) return;
     const observer = new IntersectionObserver(
       entries => {
-        if (entries[0].isIntersecting && hasMoreRef.current && !loadingRef.current) load(pageRef.current);
+        if (entries[0].isIntersecting && hasMoreRef.current && !loadingRef.current) load(pageRef.current, { append: true });
       },
       { rootMargin: '160px' }
     );
@@ -175,7 +231,9 @@ export default function VerificationsTab({ onOpenVerifyDrawer, onVerifyBadge, to
     return () => observer.disconnect();
   }, [load]);
 
-  const countLabel = meta ? `${rows.length} / ${meta.total.toLocaleString()}` : rows.length ? `${rows.length} loaded` : '';
+  // Rows decided here stay visible but no longer match the filter: don't count them.
+  const matching = filter ? rows.filter(r => r.status === filter).length : rows.length;
+  const countLabel = meta ? `${matching} / ${meta.total.toLocaleString()}` : rows.length ? `${rows.length} loaded` : '';
   const inReview = meta?.in_review ?? 0;
 
   return (
@@ -208,7 +266,7 @@ export default function VerificationsTab({ onOpenVerifyDrawer, onVerifyBadge, to
           </div>
           <button
             className="action-btn"
-            onClick={() => load(1, true)}
+            onClick={() => load(1, { sync: true })}
             disabled={syncing}
             title="Fetch the latest sessions from Didit now"
             style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}
@@ -321,7 +379,7 @@ export default function VerificationsTab({ onOpenVerifyDrawer, onVerifyBadge, to
             <span className="spinner"></span> {syncing ? 'Syncing with Didit…' : 'Loading…'}
           </div>
           {!loading && hasMore && (
-            <button className="action-btn" onClick={() => load(pageRef.current)}>Load more</button>
+            <button className="action-btn" onClick={() => load(pageRef.current, { append: true })}>Load more</button>
           )}
           <div className={`end-msg${!hasMore && !loading && rows.length > 0 ? ' active' : ''}`}>
             All {meta?.total.toLocaleString() ?? ''} loaded

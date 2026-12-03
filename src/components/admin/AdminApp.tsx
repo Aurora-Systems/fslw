@@ -14,7 +14,7 @@ import VerificationsTab from './tabs/VerificationsTab';
 import VehiclesTab from './tabs/VehiclesTab';
 import TransactionsTab from './tabs/TransactionsTab';
 import ApiKeysTab from './tabs/ApiKeysTab';
-import VerificationDrawer from './VerificationDrawer';
+import VerificationDrawer, { type VerificationDecision } from './VerificationDrawer';
 import JobDrawer from './JobDrawer';
 import VehicleModal from './VehicleModal';
 
@@ -71,6 +71,14 @@ export default function AdminApp({ session, adminData, onLogout }: AdminAppProps
   const [modalTitle, setModalTitle] = useState('');
 
   const [refreshKey, setRefreshKey] = useState(0);
+
+  // The latest approve/decline. The Verifications tab updates that row in place:
+  // remounting it would lose the admin's scroll position, search and filter.
+  const [lastDecision, setLastDecision] = useState<VerificationDecision | null>(null);
+  const handleDecided = useCallback((decision: VerificationDecision) => {
+    setLastDecision(decision);
+    setVerifyBadge(n => Math.max(0, n - 1)); // only In Review sessions can be decided
+  }, []);
 
   const adminName = adminData?.name || session.user?.email?.split('@')[0] || 'Admin';
   const adminRole = adminData?.role || 'staff';
@@ -179,6 +187,7 @@ export default function AdminApp({ session, adminData, onLogout }: AdminAppProps
               key={`verifications-${refreshKey}`}
               onOpenVerifyDrawer={openVerifyDrawer}
               onVerifyBadge={setVerifyBadge}
+              lastDecision={lastDecision}
               token={currentToken}
             />
           )}
@@ -216,7 +225,7 @@ export default function AdminApp({ session, adminData, onLogout }: AdminAppProps
         sessionId={drawerSessionId}
         onClose={closeVerifyDrawer}
         currentToken={currentToken}
-        onDecided={() => setRefreshKey(k => k + 1)}
+        onDecided={handleDecided}
       />
 
       <VehicleModal

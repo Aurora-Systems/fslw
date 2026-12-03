@@ -4,6 +4,14 @@ import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { X, CheckCircle, Clock, XCircle, HelpCircle } from 'lucide-react';
 import { createClient } from '@/lib/supabase';
 
+/** What an admin just decided, so a list can update that one row in place. */
+export interface VerificationDecision {
+  session_id: string;
+  status: string;
+  /** This is now the attempt the app checks for the courier. */
+  now_current: boolean;
+}
+
 interface VerificationDrawerProps {
   open: boolean;
   userId: string | null;
@@ -12,8 +20,8 @@ interface VerificationDrawerProps {
   sessionId?: string | null;
   onClose: () => void;
   currentToken: string | null;
-  /** Called after an admin approves/declines, so lists can refresh. */
-  onDecided?: () => void;
+  /** Called after an admin approves/declines, so lists can update. */
+  onDecided?: (decision: VerificationDecision) => void;
 }
 
 interface UserData {
@@ -350,7 +358,14 @@ export default function VerificationDrawer({
         body: JSON.stringify({ decision, comment: note.trim() || undefined }),
       });
       const body = await res.json().catch(() => ({}));
-      if (res.ok) onDecided?.(); // refresh lists even if the admin has moved on
+      // Update lists even if the admin has moved on.
+      if (res.ok) {
+        onDecided?.({
+          session_id: body.session_id ?? sessionId ?? '',
+          status: body.status,
+          now_current: body.now_current === true,
+        });
+      }
       if (gen !== genRef.current) return; // the drawer now shows someone else
       if (!res.ok) {
         setDecisionError(body?.error || `Could not ${decision} this verification`);
